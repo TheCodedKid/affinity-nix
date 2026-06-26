@@ -47,6 +47,20 @@ struct Arguments {
     #[arg(long)]
     verbose: bool,
 
+    /// Use the native Wine Wayland driver (x11,wayland) instead of XWayland.
+    /// Fixes HiDPI blur but is experimental — global hotkeys and the colour
+    /// picker / magnifier may misbehave, and multi-monitor can wedge the surface.
+    #[arg(long)]
+    wayland: bool,
+
+    /// Render into a fixed-size Wine virtual desktop. Stops Affinity
+    /// resetting/crashing when dragged across monitors, since the window no
+    /// longer triggers a display-mode change. Pass an explicit size
+    /// (`--virtual-desktop 2560x1440`) or just `--virtual-desktop` to size it to
+    /// the smallest connected monitor automatically.
+    #[arg(long, value_name = "WxH", num_args = 0..=1, default_missing_value = "auto")]
+    virtual_desktop: Option<String>,
+
     /// Specified tool to use. If none matches, defaults to the affinity application.
     #[command(subcommand)]
     subcommand: Option<Program>,
@@ -117,22 +131,82 @@ impl Paths {
     }
 }
 
-fn init_tracing() {
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::TRACE)
-        .finish();
+fn init_tracing(level: Level) {
+    let subscriber = FmtSubscriber::builder().with_max_level(level).finish();
 
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 }
 
+/// Pick the smallest "WxH" by pixel area from a set of mode strings. Smallest so
+/// a virtual desktop sized to it still fits on every monitor. Ignores garbage.
+fn smallest_mode<'a>(modes: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    modes
+        .into_iter()
+        .filter_map(|mode| {
+            let (w, h) = mode.trim().split_once('x')?;
+            let (w, h) = (w.trim().parse::<u64>().ok()?, h.trim().parse::<u64>().ok()?);
+            Some((w * h, format!("{w}x{h}")))
+        })
+        .min_by_key(|(area, _)| *area)
+        .map(|(_, mode)| mode)
+}
+
+/// Smallest connected monitor's preferred resolution as "WxH", read from
+/// `/sys/class/drm/*/{status,modes}` (no display-server connection needed).
+/// The first line of `modes` is the preferred (native) mode, e.g. "2560x1440".
+/// Returns None if nothing usable is found (caller falls back to a default).
+fn detect_smallest_monitor() -> Option<String> {
+    let modes: Vec<String> = fs::read_dir("/sys/class/drm")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| fs::read_to_string(e.path().join("status")).is_ok_and(|s| s.trim() == "connected"))
+        .filter_map(|e| fs::read_to_string(e.path().join("modes")).ok())
+        .filter_map(|m| m.lines().next().map(str::to_owned))
+        .collect();
+
+    smallest_mode(modes.iter().map(String::as_str))
+}
+
 fn make_env(expression: duct::Expression, wine_prefix: &Path, verbose: bool) -> duct::Expression {
-    let expression = expression.env("WINEPREFIX", wine_prefix.display().to_string());
+    let expression = expression
+        .env("WINEPREFIX", wine_prefix.display().to_string())
+        // futex-based thread sync. Big smoothness win under load; Wine falls
+        // back automatically if the kernel/build lacks futex2 support.
+        .env("WINEFSYNC", "1");
 
     if verbose {
         return expression;
     }
 
     expression.env("WINEDEBUG", "-all,fixme-all".to_string())
+}
+
+/// Run `expression`, streaming its merged stdout/stderr, then wait for exit.
+/// `print` sends output to stdout (the app); otherwise it goes to the log.
+fn run_and_log(expression: duct::Expression, print: bool, what: &str) -> anyhow::Result<()> {
+    let handle = expression.stderr_to_stdout().unchecked().reader()?;
+
+    for line in BufReader::new(&handle).lines() {
+        let line = line?;
+        if print {
+            println!("{line}");
+        } else {
+            info!("{line}");
+        }
+    }
+
+    // EOF on the pipe means every writer closed it, i.e. the child exited, so
+    // try_wait reliably reaps it here.
+    let output = handle
+        .try_wait()?
+        .ok_or_else(|| anyhow::anyhow!("{what}: child still running after EOF"))?;
+
+    if !output.status.success() {
+        return Err(anyhow::anyhow!("{what} failed: {:?}", output.status));
+    }
+
+    Ok(())
 }
 
 #[instrument]
@@ -183,41 +257,21 @@ fn warmup_prefix_registry(destination: &PathBuf, user: &String) -> io::Result<()
 
 #[instrument(skip_all)]
 fn wineboot_update(wine_prefix: &Path, verbose: bool) -> anyhow::Result<()> {
-    let handle = make_env(
-        cmd!(WINE, "wineboot", "--update")
-            .stderr_to_stdout()
-            .unchecked(),
-        wine_prefix,
-        verbose,
+    run_and_log(
+        make_env(cmd!(WINE, "wineboot", "--update"), wine_prefix, verbose),
+        false,
+        "wineboot --update",
     )
-    .reader()?;
-
-    let lines = BufReader::new(&handle).lines();
-
-    for line in lines {
-        let line = line?;
-        info!("{line}");
-    }
-
-    match handle.try_wait()? {
-        Some(output) => {
-            if !output.status.success() {
-                return Err(anyhow::anyhow!(
-                    "wineboot --update failed: {:?}",
-                    output.status
-                ));
-            }
-        }
-        None => {
-            error!("wineboot child is still running in some way.");
-        }
-    }
-
-    Ok(())
 }
 
 #[instrument(skip_all)]
-fn execute(paths: &Paths, program: &ProgramToExecute, verbose: bool) -> anyhow::Result<()> {
+fn execute(
+    paths: &Paths,
+    program: &ProgramToExecute,
+    verbose: bool,
+    wayland: bool,
+    virtual_desktop: Option<&str>,
+) -> anyhow::Result<()> {
     let user = std::env::var("USER")?;
 
     info!(user = ?user);
@@ -239,6 +293,86 @@ fn execute(paths: &Paths, program: &ProgramToExecute, verbose: bool) -> anyhow::
     }
 
     info!("finished pre-check");
+
+    // Select the Wine graphics driver. "x11,wayland" tries the native Wayland
+    // driver and falls back to X11; plain "x11" forces XWayland. Set explicitly
+    // either way so toggling --wayland off restores X11 in the persisted prefix.
+    let driver = if wayland { "x11,wayland" } else { "x11" };
+    run_and_log(
+        make_env(
+            cmd!(
+                WINE,
+                "reg",
+                "add",
+                r"HKCU\Software\Wine\Drivers",
+                "/v",
+                "Graphics",
+                "/t",
+                "REG_SZ",
+                "/d",
+                driver,
+                "/f"
+            ),
+            &paths.wine_prefix,
+            verbose,
+        ),
+        false,
+        "set graphics driver",
+    )?;
+
+    // Optional fixed-size virtual desktop. Keeps the whole app inside one root
+    // window so dragging across monitors with differing scale doesn't trigger a
+    // display-mode change (which otherwise resets/crashes Affinity). Setting the
+    // Explorer "Desktop" name to empty restores normal rootless mode.
+    let desktop_name = if virtual_desktop.is_some() {
+        "Default"
+    } else {
+        ""
+    };
+    run_and_log(
+        make_env(
+            cmd!(
+                WINE,
+                "reg",
+                "add",
+                r"HKCU\Software\Wine\Explorer",
+                "/v",
+                "Desktop",
+                "/t",
+                "REG_SZ",
+                "/d",
+                desktop_name,
+                "/f"
+            ),
+            &paths.wine_prefix,
+            verbose,
+        ),
+        false,
+        "set virtual desktop mode",
+    )?;
+    if let Some(resolution) = virtual_desktop {
+        run_and_log(
+            make_env(
+                cmd!(
+                    WINE,
+                    "reg",
+                    "add",
+                    r"HKCU\Software\Wine\Explorer\Desktops",
+                    "/v",
+                    "Default",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    resolution,
+                    "/f"
+                ),
+                &paths.wine_prefix,
+                verbose,
+            ),
+            false,
+            "set virtual desktop size",
+        )?;
+    }
 
     let application_handle = match program {
         ProgramToExecute::Affinity { arguments } => {
@@ -276,62 +410,17 @@ fn execute(paths: &Paths, program: &ProgramToExecute, verbose: bool) -> anyhow::
         ProgramToExecute::Other(Program::Wineserver { arguments }) => cmd(WINESERVER, arguments),
     };
 
-    let application_handle = make_env(
-        application_handle.stderr_to_stdout().unchecked(),
-        &paths.wine_prefix,
-        verbose,
-    )
-    .reader()?;
+    run_and_log(
+        make_env(application_handle, &paths.wine_prefix, verbose),
+        true,
+        "application process",
+    )?;
 
-    let lines = BufReader::new(&application_handle).lines();
-
-    for line in lines {
-        let line = line?;
-        println!("{line}");
-    }
-
-    match application_handle.try_wait()? {
-        Some(output) => {
-            if !output.status.success() {
-                return Err(anyhow::anyhow!(
-                    "application process failed: {:?}",
-                    output.status
-                ));
-            } else {
-                info!(status = ?output.status, "application process ended cleanly");
-            }
-        }
-        None => {
-            error!("application process is still running in some way.");
-        }
-    }
-
-    let wineserver_wait = make_env(
-        cmd!(WINESERVER, "-w").stderr_to_stdout().unchecked(),
-        &paths.wine_prefix,
-        verbose,
-    )
-    .reader()?;
-
-    let lines = BufReader::new(&wineserver_wait).lines();
-
-    for line in lines {
-        let line = line?;
-        info!("{line}");
-    }
-
-    match wineserver_wait.try_wait()? {
-        Some(output) => {
-            if !output.status.success() {
-                return Err(anyhow::anyhow!("wineserver -w failed: {:?}", output.status));
-            } else {
-                info!(status = ?output.status, "wineserver -w exited cleanly");
-            }
-        }
-        None => {
-            error!("wineserver child is still running in some way.");
-        }
-    }
+    run_and_log(
+        make_env(cmd!(WINESERVER, "-w"), &paths.wine_prefix, verbose),
+        false,
+        "wineserver -w",
+    )?;
 
     Ok(())
 }
@@ -409,39 +498,21 @@ fn mount_run_unprivileged(
     paths: &Paths,
     program: &ProgramToExecute,
     verbose: bool,
+    wayland: bool,
+    virtual_desktop: Option<&str>,
 ) -> anyhow::Result<()> {
-    let handle = cmd!(
-        FUSE_OVERLAYFS,
-        "-o",
-        make_mount_options(paths),
-        &paths.wine_prefix
-    )
-    .stderr_to_stdout()
-    .unchecked()
-    .reader()?;
+    run_and_log(
+        cmd!(
+            FUSE_OVERLAYFS,
+            "-o",
+            make_mount_options(paths),
+            &paths.wine_prefix
+        ),
+        false,
+        "fuse-overlayfs mount",
+    )?;
 
-    let lines = BufReader::new(&handle).lines();
-
-    for line in lines {
-        let line = line?;
-        info!("{line}");
-    }
-
-    match handle.try_wait()? {
-        Some(output) => {
-            if !output.status.success() {
-                return Err(anyhow::anyhow!(
-                    "fuse-overlayfs failed to mount: {:?}",
-                    output.status
-                ));
-            }
-        }
-        None => {
-            error!("fuse-overlayfs child is still running in some way.");
-        }
-    }
-
-    if let Err(err) = execute(paths, program, verbose) {
+    if let Err(err) = execute(paths, program, verbose, wayland, virtual_desktop) {
         error!(error = ?err, "Running with fuse failed.");
         let _ = cleanup_fuse(paths);
         return Err(anyhow::anyhow!(
@@ -464,7 +535,13 @@ fn cleanup_privileged(paths: &Paths) {
 }
 
 #[instrument(skip_all)]
-fn mount_execute_privileged(paths: &Paths, program: &ProgramToExecute, verbose: bool) {
+fn mount_execute_privileged(
+    paths: &Paths,
+    program: &ProgramToExecute,
+    verbose: bool,
+    wayland: bool,
+    virtual_desktop: Option<&str>,
+) {
     match mount(
         Some("overlay"),
         &paths.wine_prefix,
@@ -473,7 +550,7 @@ fn mount_execute_privileged(paths: &Paths, program: &ProgramToExecute, verbose: 
         Some(make_mount_options(paths).as_str()),
     ) {
         Ok(_) => {
-            if let Err(err) = execute(paths, program, verbose) {
+            if let Err(err) = execute(paths, program, verbose, wayland, virtual_desktop) {
                 error!(error = ?err, "Running privileged failed.");
                 cleanup_privileged(paths);
                 std::process::exit(1);
@@ -494,24 +571,26 @@ fn mount_run_privileged(
     ids: (u32, u32),
     program: &ProgramToExecute,
     verbose: bool,
+    wayland: bool,
+    virtual_desktop: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Err(err) = fs::write("/proc/self/setgroups", b"deny\n") {
         error!(error = ?err, "failed to write setgroups");
-        mount_run_unprivileged(paths, program, verbose)?;
+        mount_run_unprivileged(paths, program, verbose, wayland, virtual_desktop)?;
         return Ok(());
     }
 
     let uid_map = format!("0 {} 1\n", ids.0);
     if let Err(err) = fs::write("/proc/self/uid_map", uid_map) {
         error!(error = ?err, "failed to write uid_map");
-        mount_run_unprivileged(paths, program, verbose)?;
+        mount_run_unprivileged(paths, program, verbose, wayland, virtual_desktop)?;
         return Ok(());
     }
 
     let gid_map = format!("0 {} 1\n", ids.1);
     if let Err(err) = fs::write("/proc/self/gid_map", gid_map) {
         error!(error = ?err, "failed to write gid_map");
-        mount_run_unprivileged(paths, program, verbose)?;
+        mount_run_unprivileged(paths, program, verbose, wayland, virtual_desktop)?;
         return Ok(());
     }
 
@@ -519,7 +598,7 @@ fn mount_run_privileged(
         Ok(ForkResult::Parent { child }) => match waitpid(child, None) {
             Ok(WaitStatus::Exited(_, status)) if status == MOUNT_FAIL_STATUS => {
                 info!("Falling back on unprivileged due to failed mount");
-                mount_run_unprivileged(paths, program, verbose)?;
+                mount_run_unprivileged(paths, program, verbose, wayland, virtual_desktop)?;
             }
             Ok(WaitStatus::Exited(_, status)) => {
                 std::process::exit(status);
@@ -539,13 +618,13 @@ fn mount_run_privileged(
                 // make sure this namespace dies if the parent ends
                 nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL);
             }
-            mount_execute_privileged(paths, program, verbose);
+            mount_execute_privileged(paths, program, verbose, wayland, virtual_desktop);
             std::process::exit(0);
         }
         Err(err) => {
             error!(errorno = ?err, "Fork failed.");
             info!("Falling back on unprivileged");
-            mount_run_unprivileged(paths, program, verbose)?;
+            mount_run_unprivileged(paths, program, verbose, wayland, virtual_desktop)?;
         }
     }
 
@@ -553,9 +632,13 @@ fn mount_run_privileged(
 }
 
 fn main() -> anyhow::Result<()> {
-    init_tracing();
-
     let args = Arguments::parse();
+
+    init_tracing(if args.verbose {
+        Level::TRACE
+    } else {
+        Level::INFO
+    });
 
     let base = BaseDir::new(if cfg!(feature = "v3") {
         "affinity-v3"
@@ -596,13 +679,58 @@ fn main() -> anyhow::Result<()> {
 
     info!(program = ?program);
 
+    // Resolve `--virtual-desktop` with no value (clap stores "auto") to a
+    // detected monitor size, falling back to 1920x1080 if detection fails.
+    let virtual_desktop = args.virtual_desktop.map(|v| {
+        let resolved = if v == "auto" {
+            detect_smallest_monitor().unwrap_or_else(|| {
+                error!("could not detect monitor size, defaulting virtual desktop to 1920x1080");
+                "1920x1080".to_string()
+            })
+        } else {
+            v
+        };
+        info!(virtual_desktop = %resolved, "virtual desktop size");
+        resolved
+    });
+    let virtual_desktop = virtual_desktop.as_deref();
+
     match unshare {
-        Ok(()) => mount_run_privileged(&paths, (uid, gid), &program, args.verbose),
+        Ok(()) => mount_run_privileged(
+            &paths,
+            (uid, gid),
+            &program,
+            args.verbose,
+            args.wayland,
+            virtual_desktop,
+        ),
         Err(err) => {
             error!(errorno = ?err, "Unshare failed.");
-            mount_run_unprivileged(&paths, &program, args.verbose)?;
+            mount_run_unprivileged(&paths, &program, args.verbose, args.wayland, virtual_desktop)?;
 
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smallest_mode;
+
+    #[test]
+    fn smallest_mode_picks_least_area_and_skips_garbage() {
+        assert_eq!(
+            smallest_mode(["2560x1440", "1920x1080", "3840x2160"]).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            smallest_mode(["2560x1440", "2560x1440"]).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            smallest_mode(["garbage", "1280x720", ""]).as_deref(),
+            Some("1280x720")
+        );
+        assert_eq!(smallest_mode(Vec::<&str>::new()).as_deref(), None);
     }
 }
